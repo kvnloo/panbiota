@@ -11,24 +11,60 @@ from . import sc as _sc
 from . import schema
 
 
-def _read_fasta_dict(path: str | Path) -> Dict[str, str]:
+def _read_fasta_dict(path: str | Path, *, keep_ids: set[str] | None = None) -> Dict[str, str]:
+    import io
+
     seqs: Dict[str, str] = {}
+    if keep_ids is not None and not keep_ids:
+        return seqs
     cur_id: str | None = None
+    keep_cur = False
     chunks: list[str] = []
-    with open(path, "r", encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.strip()
-            if not line:
-                continue
-            if line.startswith(">"):
-                if cur_id is not None:
-                    seqs[cur_id] = "".join(chunks)
-                cur_id = line[1:].split()[0]
-                chunks = []
-            else:
-                chunks.append(line)
-        if cur_id is not None:
-            seqs[cur_id] = "".join(chunks)
+    with open(path, "rb") as raw_fh:
+        head = raw_fh.read(2)
+        if raw_fh.seekable():
+            raw_fh.seek(0)
+            src_fh: Any = raw_fh
+        else:
+            buf = head
+
+            class _Prefixed(io.RawIOBase):
+                def readable(self) -> bool:
+                    return True
+
+                def readinto(self, b: Any) -> int:
+                    nonlocal buf
+                    if buf:
+                        n = min(len(buf), len(b))
+                        b[:n], buf = buf[:n], buf[n:]
+                        return n
+                    return raw_fh.readinto(b)
+
+            src_fh = io.BufferedReader(_Prefixed())
+        if head == b"\x1f\x8b":
+            import gzip
+
+            stream: Any = gzip.open(src_fh, "rt", encoding="utf-8")
+        else:
+            stream = io.TextIOWrapper(src_fh, encoding="utf-8")
+        with stream as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    if cur_id is not None and keep_cur:
+                        seqs[cur_id] = "".join(chunks)
+                    parts = line[1:].split()
+                    if not parts:
+                        raise ValueError(f"Empty FASTA header in {path}")
+                    cur_id = parts[0]
+                    keep_cur = keep_ids is None or cur_id in keep_ids
+                    chunks = []
+                elif keep_cur:
+                    chunks.append(line)
+            if cur_id is not None and keep_cur:
+                seqs[cur_id] = "".join(chunks)
     return seqs
 
 
@@ -451,14 +487,16 @@ def run_genomics(
             evalue=evalue,
         )
 
-        pred_seqs = _read_fasta_dict(prot_path) if prot_path.exists() else {}
-        db_seqs = _read_fasta_dict(protein_db)
+        parsed_hits = [pair for h in (hits or []) if all(pair := _parse_parallax_hit(h))]
+        needed_q = {hq for hq, _ in parsed_hits}
+        needed_t = {ht for _, ht in parsed_hits}
+        pred_seqs = _read_fasta_dict(prot_path, keep_ids=needed_q) if (needed_q and prot_path.exists()) else {}
+        db_seqs = _read_fasta_dict(protein_db, keep_ids=needed_t) if needed_t else {}
 
         # Group matched DB homologs by predicted query protein and pick the query with the most homologs.
         hits_by_query: Dict[str, list[str]] = {}
-        for h in hits or []:
-            hq, ht = _parse_parallax_hit(h)
-            if hq and ht and hq in pred_seqs and ht in db_seqs:
+        for hq, ht in parsed_hits:
+            if hq in pred_seqs and ht in db_seqs:
                 bucket = hits_by_query.setdefault(hq, [])
                 if ht not in bucket:
                     bucket.append(ht)
@@ -533,12 +571,13 @@ def run_genomics(
             device=device,
             evalue=evalue,
         )
-        db_seqs = _read_fasta_dict(protein_db)
+        parsed_hits = [pair for h in (hits or []) if all(pair := _parse_parallax_hit(h))]
+        needed_t = {ht for _, ht in parsed_hits}
+        db_seqs = _read_fasta_dict(protein_db, keep_ids=needed_t) if needed_t else {}
         # Group matched DB homologs by query transcript so unrelated gene families are never mixed.
         hits_by_query: Dict[str, list[str]] = {}
-        for h in hits or []:
-            hq, ht = _parse_parallax_hit(h)
-            if hq and ht and ht in db_seqs:
+        for hq, ht in parsed_hits:
+            if ht in db_seqs:
                 bucket = hits_by_query.setdefault(hq, [])
                 if ht not in bucket:
                     bucket.append(ht)

@@ -1044,3 +1044,60 @@ def test_segment_and_run_spatial_transcripts_handoff_contract(tmp_path: Path):
     assert schema.COUNTS_LAYER in out.layers
     hist = schema.get_history(out)
     assert hist[0]["step"] == "segment" and hist[0]["package"] == "septum"
+
+
+def test_read_fasta_dict_supports_gzip_fifo_filtering_and_rejects_empty_header(tmp_path: Path):
+    import gzip
+    import os
+    import threading
+    from panbiota.pipelines import _read_fasta_dict
+
+    payload = b">p1 desc\nMAAA\nAA\n>p2\nMCCC\n>p3\nMDDD\n"
+    gz_path = tmp_path / "db.faa.gz"
+    gz_path.write_bytes(gzip.compress(payload))
+    assert _read_fasta_dict(gz_path) == {"p1": "MAAAAA", "p2": "MCCC", "p3": "MDDD"}
+    assert _read_fasta_dict(gz_path, keep_ids={"p2"}) == {"p2": "MCCC"}
+
+    bad_path = tmp_path / "empty_hdr.faa"
+    bad_path.write_text(">   \nMAAA\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Empty FASTA header"):
+        _read_fasta_dict(bad_path)
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "stream.faa.gz"
+        os.mkfifo(fifo)
+        gz_bytes = gzip.compress(payload)
+        t = threading.Thread(target=lambda: fifo.write_bytes(gz_bytes), daemon=True)
+        t.start()
+        try:
+            assert _read_fasta_dict(fifo, keep_ids={"p1", "p3"}) == {"p1": "MAAAAA", "p3": "MDDD"}
+        finally:
+            t.join(timeout=5)
+
+
+def test_genomics_tree_pipelines_handle_gzipped_protein_db_and_skip_unmatched_db(tmp_path: Path):
+    import gzip
+
+    db_gz = tmp_path / "swissprot.faa.gz"
+    db_gz.write_bytes(gzip.compress(b">h0\nMAAAA\n>h1\nMAAAC\n>h2\nMAAAD\n>unused\nMZZZZ\n"))
+    hits = [
+        "tx0\th0\t95.0\t5\t0\t0\t1\t5\t1\t5\t1e-12\t60\n",
+        "tx0\th1\t90.0\t5\t0\t0\t1\t5\t1\t5\t1e-10\t55\n",
+        "tx0\th2\t85.0\t5\t0\t0\t1\t5\t1\t5\t1e-9\t50\n",
+    ]
+    captured: list[list[tuple[str, str]]] = []
+    fake_msa = SimpleNamespace(to_fasta=lambda p: Path(p).write_text(">x\nM\n", encoding="utf-8"))
+    fake_tree = SimpleNamespace(newick="(h0,h1,h2);")
+
+    def fake_align_and_tree(records, **kwargs):
+        captured.append(list(records))
+        return fake_msa, fake_tree
+
+    with mock.patch("panbiota.pipelines._genomics.assemble_transcriptome", return_value="ok"),          mock.patch("panbiota.pipelines._genomics.search", return_value=hits),          mock.patch("panbiota.pipelines._genomics.align_and_tree", side_effect=fake_align_and_tree):
+        res = pb.run_genomics("rna_to_tree", inputs="reads.fq.gz", protein_db=db_gz, out_dir=tmp_path / "r2t")
+    assert res["selected_sequences"] == 3
+    assert captured[-1] == [("h0", "MAAAA"), ("h1", "MAAAC"), ("h2", "MAAAD")]
+
+    with mock.patch("panbiota.pipelines._genomics.annotate", return_value="ok"),          mock.patch("panbiota.pipelines._genomics.search", return_value=[]),          mock.patch("panbiota.pipelines._read_fasta_dict", side_effect=AssertionError("should not read DB on 0 hits")):
+        res0 = pb.run_genomics("genome_to_tree", genome_fasta=tmp_path / "g.fa", protein_db=db_gz, out_dir=tmp_path / "g2t")
+    assert res0["selected_sequences"] == 0 and res0["tree"] is None
