@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import keyword
 import re
 import time
 import warnings
@@ -10,6 +11,14 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 from ._registry import load_backend
 from . import schema
+
+
+def _patsy_term(col: str) -> str:
+    """Return a Patsy-safe formula term for an obs or metadata column name."""
+    if col.isidentifier() and not keyword.iskeyword(col):
+        return col
+    escaped = col.replace("\\", "\\\\").replace('"', '\\"')
+    return f'Q("{escaped}")'
 
 
 def _resolve_sample_design(
@@ -36,9 +45,10 @@ def _resolve_sample_design(
     if eff_design is None:
         if condition is None:
             raise ValueError("Provide either `condition` or an explicit `design`/`formula` string.")
+        cond_term = _patsy_term(condition)
         if donor_metadata is not None and condition in donor_metadata.columns:
             # External donor_metadata has one row per biological sample/donor.
-            eff_design = f"~ {condition}"
+            eff_design = f"~ {cond_term}"
         elif condition in adata.obs.columns:
             nunq = adata.obs.groupby(eff_sample, observed=True)[condition].nunique(dropna=False)
             if int(nunq.max()) > 1:
@@ -47,8 +57,9 @@ def _resolve_sample_design(
 
                 # Paired design (e.g., same donor profiled across multiple conditions):
                 # each (donor, condition) pair is a biological sample blocked by donor.
-                donor_term = f"C({eff_sample})" if is_numeric_dtype(adata.obs[eff_sample]) else eff_sample
-                eff_design = f"~ {condition} + {donor_term}"
+                sample_term = _patsy_term(eff_sample)
+                donor_term = f"C({sample_term})" if is_numeric_dtype(adata.obs[eff_sample]) else sample_term
+                eff_design = f"~ {cond_term} + {donor_term}"
                 paired_col = "panbiota_sample"
                 pairs = pd.DataFrame(
                     {"donor": adata.obs[eff_sample], "condition": adata.obs[condition]}
@@ -62,7 +73,7 @@ def _resolve_sample_design(
                 adata.obs[paired_col] = sample_ids
                 eff_sample = paired_col
             else:
-                eff_design = f"~ {condition}"
+                eff_design = f"~ {cond_term}"
         else:
             raise KeyError(
                 f"Condition column {condition!r} not found in adata.obs"
@@ -73,7 +84,7 @@ def _resolve_sample_design(
     if auto_contrast and eff_contrast is None:
         if condition is None:
             raise ValueError("Provide `contrast` explicitly when `condition` is not specified.")
-        eff_contrast = condition
+        eff_contrast = _patsy_term(condition)
 
     return eff_sample, eff_design, eff_contrast
 
