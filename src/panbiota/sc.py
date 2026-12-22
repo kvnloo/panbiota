@@ -133,6 +133,7 @@ def pp(
     adata: Any,
     *,
     batch_key: str | None = None,
+    sample_key: str | None = None,
     batch_idx: Any | None = None,
     layer: str | None = None,
     empty_profile: Any | None = None,
@@ -147,14 +148,37 @@ def pp(
     Preserves raw counts in ``adata.layers["counts"]`` (when ``layer=None``) and populates
     ``adata.obsm["X_panbiota"]``, ``adata.layers["panbiota_clean"]``,
     ``adata.obs["panbiota_doublet_prob"]``, and ``adata.obs["panbiota_ambient_fraction"]``.
+
+    For multi-biopsy or multiplexed cohorts, pass ``sample_key`` to separate physical capture
+    channels/lanes (PCR amplification factor, doublet simulation, and ambient decontamination)
+    from the integration ``batch_key``: use the biopsy column when each biopsy is captured
+    separately, or the channel/lane column when biopsies are hashed/multiplexed together. When
+    ``sample_key=None``, Meniscus defaults to ``batch_key`` (or ``batch_idx`` when provided).
     """
     meniscus, spec, version = load_backend("pp", caller="pb.pp")
     t0 = time.perf_counter()
 
+    if sample_key is not None and sample_key not in adata.obs.columns:
+        raise KeyError(f"Column {sample_key!r} not found in adata.obs {list(adata.obs.columns)}.")
+
+    model = meniscus.Meniscus(device=device, seed=seed)
+    extra_fit_kwargs: Dict[str, Any] = {}
+    if sample_key is not None:
+        import inspect
+
+        ft_params = inspect.signature(model.fit_transform).parameters
+        if "sample_key" not in ft_params and not any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in ft_params.values()
+        ):
+            raise TypeError(
+                f"Installed {spec.dist_name} {version} does not support `sample_key` in "
+                "Meniscus.fit_transform(); upgrade to meniscus-sc>=0.8.0."
+            )
+        extra_fit_kwargs["sample_key"] = sample_key
+
     target = adata.copy() if copy else adata
     counts_layer = schema.ensure_counts_layer(target, layer=layer)
 
-    model = meniscus.Meniscus(device=device, seed=seed)
     model.fit_transform(
         target,
         batch_key=batch_key,
@@ -163,6 +187,7 @@ def pp(
         empty_profile=empty_profile,
         empty_adata=empty_adata,
         copy=False,
+        **extra_fit_kwargs,
     )
 
     target.obsm[schema.LATENT_KEY] = target.obsm["X_meniscus"]
@@ -175,7 +200,13 @@ def pp(
         step="pp",
         package=spec.dist_name,
         version=version,
-        inputs={"layer": counts_layer, "batch_key": batch_key, "device": device, "seed": seed},
+        inputs={
+            "layer": counts_layer,
+            "batch_key": batch_key,
+            "sample_key": sample_key,
+            "device": device,
+            "seed": seed,
+        },
         outputs=[
             f"layers/{counts_layer}",
             f"layers/{schema.CLEAN_LAYER}",
@@ -586,6 +617,7 @@ def de(
     strata_key: str | None = None,
     layer: str | None = None,
     donor_metadata: Any | None = None,
+    block: str | None = None,
     compute_stratum_shrink: bool = False,
     backend: str = "auto",
     copy: bool = False,
@@ -597,9 +629,40 @@ def de(
     ``"within_donor_pca"`` basis to avoid condition-driven splitting of shared cell states into
     disjoint micro-strata. Pass an explicit ``obsm`` key (e.g., ``basis="X_panbiota"``), discrete
     ``strata_key="panbiota_cluster"``, or ``basis=None`` (global pseudobulk) to override.
+
+    For paired or repeated-measures multi-biopsy designs, pass ``block`` naming the donor/patient
+    column in ``adata.obs`` (or in ``donor_metadata`` when provided) to forward blocking into
+    ``isocline.de(..., block=...)`` (fixed-effect block-Schur for within-block contrasts, or
+    random-intercept GLS for between-block contrasts). Pass a biopsy/sample-level ``donor_key``
+    (or use auto-paired ``donor=`` with ``condition=``, which constructs ``panbiota_sample``);
+    if each block has only one sample, Isocline keeps ``block_mode="none"``. (In ``pb.da()``, the
+    analogous Fulcrum parameter is named ``block_key``.)
     """
     isocline, spec, version = load_backend("de", caller="pb.de")
     t0 = time.perf_counter()
+
+    extra_de_kwargs: Dict[str, Any] = {}
+    if block is not None:
+        import inspect
+
+        if donor_metadata is not None:
+            if hasattr(donor_metadata, "columns") and block not in donor_metadata.columns:
+                raise ValueError(
+                    f"block column {block!r} not found in donor_metadata {list(donor_metadata.columns)}."
+                )
+        elif block not in adata.obs.columns:
+            raise ValueError(
+                f"block column {block!r} not found in adata.obs {list(adata.obs.columns)}."
+            )
+        de_params = inspect.signature(isocline.de).parameters
+        if "block" not in de_params and not any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in de_params.values()
+        ):
+            raise TypeError(
+                f"Installed {spec.dist_name} {version} does not support `block` in "
+                "isocline.de(); upgrade to isocline>=0.3.3."
+            )
+        extra_de_kwargs["block"] = block
 
     target = adata.copy() if copy else adata
     c_layer = schema.resolve_counts_layer(target, layer=layer)
@@ -631,6 +694,7 @@ def de(
         donor_metadata=donor_metadata,
         compute_stratum_shrink=compute_stratum_shrink,
         backend=eff_backend,
+        **extra_de_kwargs,
     )
 
     de_table = res.table.copy()
@@ -658,6 +722,8 @@ def de(
         "n_sig_fdr05": n_sig,
         "isocline_mode": str(diag.get("mode", "unknown")),
     }
+    if diag.get("block_mode") is not None:
+        meta["block_mode"] = str(diag["block_mode"])
     if "n_strata_identifiable" in diag:
         meta["n_strata_identifiable"] = int(diag["n_strata_identifiable"])
     if "reference_measure_mode" in diag:
@@ -676,6 +742,7 @@ def de(
             "requested_basis": basis,
             "strata_key": strata_key,
             "layer": c_layer,
+            "block": block,
         },
         outputs=outputs,
         elapsed_s=time.perf_counter() - t0,
