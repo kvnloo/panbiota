@@ -59,7 +59,14 @@ def _doublet_prob_meta(adata: Any) -> Dict[str, Any]:
     vals = vals.to_numpy(dtype=np.float64, na_value=np.nan)
     vals = vals[np.isfinite(vals)]
     mean, top = (float(vals.mean()), float(vals.max())) if vals.size else (None, None)
-    return {"doublet_prob": {"n_finite": int(vals.size), "mean": mean, "max": top}}
+    return {
+        "doublet_prob": {
+            "n_obs": int(adata.n_obs),
+            "n_finite": int(vals.size),
+            "mean": mean,
+            "max": top,
+        }
+    }
 
 
 def _resolve_sample_design(
@@ -480,9 +487,16 @@ def traj(
     if "rheon" in target.uns:
         outputs.append("uns/rheon")
 
-    # A cyclic or unoriented fit is still a fit; only abstention or unusable pseudotime is "unavailable".
-    pt_uncertainty = _check_rheon_pseudotime_uncertainty(target, schema.PSEUDOTIME_KEY)
-    no_fit = pt_uncertainty in ("rheon_abstained", "pseudotime_constant_or_nan")
+    # All-NaN or constant pseudotime is always "unavailable", even if Rheon also flagged cycle/orientation.
+    pt_usable = _has_varying_finite_pseudotime(target, schema.PSEUDOTIME_KEY)
+    pt_uncertainty = _rheon_summary_uncertainty(target)
+    if pt_uncertainty is None and not pt_usable:
+        pt_uncertainty = "pseudotime_constant_or_nan"
+    no_fit = pt_uncertainty == "rheon_abstained" or not pt_usable
+
+    traj_meta: Dict[str, Any] = {"inference_status": "unavailable" if no_fit else "completed"}
+    if pt_uncertainty is not None:
+        traj_meta["pseudotime_uncertainty"] = pt_uncertainty
 
     schema.record_step(
         target,
@@ -493,10 +507,7 @@ def traj(
         outputs=outputs,
         elapsed_s=time.perf_counter() - t0,
         slots_written={"pseudotime": f"obs/{schema.PSEUDOTIME_KEY}"},
-        extra_meta={
-            "inference_status": "unavailable" if no_fit else "completed",
-            "pseudotime_uncertainty": pt_uncertainty,
-        },
+        extra_meta=traj_meta,
     )
     return (target, model) if return_model else target
 
@@ -913,10 +924,20 @@ def _align_grn_prior(
     return aligned.loc[tf_list, gene_list].to_numpy(dtype=np.float64), True
 
 
-def _check_rheon_pseudotime_uncertainty(adata: Any, pt_key: str) -> str | None:
-    """Return a reason code if canonical Rheon pseudotime is abstained or direction-unidentifiable."""
+def _has_varying_finite_pseudotime(adata: Any, pt_key: str) -> bool:
+    """Return True when `adata.obs[pt_key]` has at least two distinct finite numeric values."""
+    if pt_key not in adata.obs.columns:
+        return False
     import numpy as np
+    import pandas as pd
 
+    vals = pd.to_numeric(adata.obs[pt_key], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+    finite = vals[np.isfinite(vals)]
+    return finite.size > 0 and float(np.std(finite)) > 0.0
+
+
+def _rheon_summary_uncertainty(adata: Any) -> str | None:
+    """Return a reason code from `adata.uns['rheon']['summary']` if abstained or unoriented."""
     rheon_uns = adata.uns.get("rheon")
     if isinstance(rheon_uns, dict):
         summary = rheon_uns.get("summary")
@@ -943,12 +964,16 @@ def _check_rheon_pseudotime_uncertainty(adata: Any, pt_key: str) -> str | None:
                         has_oriented_dynamic = True
                 if not has_oriented_dynamic:
                     return "rheon_no_oriented_trajectory"
+    return None
 
-    if pt_key in adata.obs.columns:
-        vals = np.asarray(adata.obs[pt_key], dtype=np.float64)
-        finite = vals[np.isfinite(vals)]
-        if finite.size == 0 or float(np.std(finite)) == 0.0:
-            return "pseudotime_constant_or_nan"
+
+def _check_rheon_pseudotime_uncertainty(adata: Any, pt_key: str) -> str | None:
+    """Return a reason code if canonical Rheon pseudotime is abstained or direction-unidentifiable."""
+    reason = _rheon_summary_uncertainty(adata)
+    if reason is not None:
+        return reason
+    if pt_key in adata.obs.columns and not _has_varying_finite_pseudotime(adata, pt_key):
+        return "pseudotime_constant_or_nan"
     return None
 
 
@@ -1268,8 +1293,8 @@ def spatial(
         elapsed_s=time.perf_counter() - t0,
         slots_written=slots,
         extra_meta={
-            # As in pb.grn, the status tracks the hypothesis tests (SVGs); domains are always computed.
-            "inference_status": "completed" if run_svgs else "disabled",
+            # As in pb.grn, the status tracks the hypothesis tests (SVGs and/or LR signaling); domains are always computed.
+            "inference_status": "completed" if (run_svgs or (lr_pairs is not None and len(lr_pairs) > 0)) else "disabled",
             "n_domains": int(target.obs[schema.SPATIAL_DOMAIN_KEY].nunique()),
         },
     )
@@ -1466,6 +1491,12 @@ def segment(
     )
     schema.ensure_counts_layer(adata)
 
+    diag = getattr(res, "diagnostics", None)
+    attr_conv = getattr(res, "converged", None)
+    diag_conv = diag.get("converged") if isinstance(diag, dict) else None
+    converged = (attr_conv is None or bool(attr_conv)) and (diag_conv is None or bool(diag_conv))
+    seg_completed = int(res.n_transcripts) > 0 and converged
+
     schema.record_step(
         adata,
         step="segment",
@@ -1481,7 +1512,7 @@ def segment(
         elapsed_s=time.perf_counter() - t0,
         slots_written={"counts": f"layers/{schema.COUNTS_LAYER}", "spatial": "obsm/spatial"},
         extra_meta={
-            "inference_status": "completed" if res.n_cells else "unavailable",
+            "inference_status": "completed" if seg_completed else "unavailable",
             "n_cells": int(res.n_cells),
             "n_transcripts": int(res.n_transcripts),
             "assigned_fraction": round(float(res.assigned_fraction), 6),
