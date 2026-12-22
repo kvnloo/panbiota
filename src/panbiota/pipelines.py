@@ -192,7 +192,32 @@ def run_scrna(
     warned_batch_omitted = False
 
     if has_design and run_da and not is_spectral_null:
-        da_contrast = contrast if isinstance(contrast, str) else None
+        da_contrast = contrast
+        if contrast is not None and not isinstance(contrast, str):
+            import numpy as np
+
+            is_da_vec = False
+            if isinstance(contrast, (np.ndarray, list, tuple)):
+                try:
+                    c_arr = np.asarray(contrast)
+                    is_da_vec = (
+                        c_arr.ndim in (1, 2)
+                        and c_arr.dtype.kind in "iuf"
+                        and c_arr.size > 0
+                        and c_arr.size == c_arr.shape[-1]
+                    )
+                except ValueError:
+                    is_da_vec = False
+            if not is_da_vec:
+                da_contrast = None
+                tested = f"the {condition!r} term" if condition is not None else "the first design term"
+                warnings.warn(
+                    f"contrast={contrast!r} is only supported by DE (Isocline); DA (Fulcrum) tests "
+                    f"{tested} instead. Call pb.da() with a column name, term name, or numeric "
+                    "vector to test another contrast.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         _sc.da(
             target,
             condition=condition,

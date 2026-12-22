@@ -21,6 +21,33 @@ def _patsy_term(col: str) -> str:
     return f'Q("{escaped}")'
 
 
+def _condition_contrast(design: str, condition: str) -> str:
+    """Return the term of `design` that tests `condition`, wherever it appears in the formula."""
+    cond_term = _patsy_term(condition)
+    if cond_term in (part.strip() for part in re.split(r"[~+]", design)):
+        return cond_term
+
+    import ast
+
+    import patsy  # Installed with fulcrum-sc.
+
+    def uses_condition(code: str) -> bool:
+        return any(
+            (isinstance(node, ast.Name) and node.id == condition)
+            or (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "id", None) == "Q"
+                and any(getattr(arg, "value", None) == condition for arg in node.args)
+            )
+            for node in ast.walk(ast.parse(code, mode="eval"))
+        )
+
+    terms = patsy.ModelDesc.from_formula(design).rhs_termlist
+    names = [t.name() for t in terms if len(t.factors) == 1 and uses_condition(t.factors[0].name())]
+    # An unmatched or ambiguous condition stays as-is so the backend rejects it by name.
+    return names[0] if len(names) == 1 else cond_term
+
+
 def _resolve_sample_design(
     adata: Any,
     *,
@@ -459,7 +486,7 @@ def da(
     donor: str | None = None,
     sample_key: str | None = None,
     design: str | None = None,
-    contrast: str | None = None,
+    contrast: Any | None = None,
     use_rep: str | None = None,
     layer: str | None = None,
     alpha: float = 0.05,
@@ -475,6 +502,8 @@ def da(
     """Test cluster-free donor-aware differential abundance & intrinsic state shifts with Fulcrum.
 
     Defaults to ``test_intrinsic=False`` to avoid Fulcrum's depth-confounded intrinsic-shift path.
+    When ``contrast`` is omitted, tests the ``condition`` term of the design (all levels jointly for a
+    multi-level factor), not whichever term an explicit ``design`` lists first.
     """
     fulcrum, spec, version = load_backend("da", caller="pb.da")
     t0 = time.perf_counter()
@@ -492,6 +521,8 @@ def da(
         contrast=contrast,
         auto_contrast=False,
     )
+    if contrast is None and condition is not None:
+        contrast = _condition_contrast(design_str, condition)
 
     import inspect
 
