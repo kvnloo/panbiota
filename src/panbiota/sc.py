@@ -48,6 +48,20 @@ def _condition_contrast(design: str, condition: str) -> str:
     return names[0] if len(names) == 1 else cond_term
 
 
+def _doublet_prob_meta(adata: Any) -> Dict[str, Any]:
+    """Summarize upstream doublet probabilities for provenance; no cutoff, no filtering, `adata` untouched."""
+    if schema.DOUBLET_PROB_KEY not in adata.obs.columns:
+        return {}
+    import numpy as np
+    import pandas as pd
+
+    vals = pd.to_numeric(adata.obs[schema.DOUBLET_PROB_KEY], errors="coerce")
+    vals = vals.to_numpy(dtype=np.float64, na_value=np.nan)
+    vals = vals[np.isfinite(vals)]
+    mean, top = (float(vals.mean()), float(vals.max())) if vals.size else (None, None)
+    return {"doublet_prob": {"n_finite": int(vals.size), "mean": mean, "max": top}}
+
+
 def _resolve_sample_design(
     adata: Any,
     *,
@@ -466,6 +480,10 @@ def traj(
     if "rheon" in target.uns:
         outputs.append("uns/rheon")
 
+    # A cyclic or unoriented fit is still a fit; only abstention or unusable pseudotime is "unavailable".
+    pt_uncertainty = _check_rheon_pseudotime_uncertainty(target, schema.PSEUDOTIME_KEY)
+    no_fit = pt_uncertainty in ("rheon_abstained", "pseudotime_constant_or_nan")
+
     schema.record_step(
         target,
         step="traj",
@@ -475,6 +493,10 @@ def traj(
         outputs=outputs,
         elapsed_s=time.perf_counter() - t0,
         slots_written={"pseudotime": f"obs/{schema.PSEUDOTIME_KEY}"},
+        extra_meta={
+            "inference_status": "unavailable" if no_fit else "completed",
+            "pseudotime_uncertainty": pt_uncertainty,
+        },
     )
     return (target, model) if return_model else target
 
@@ -576,6 +598,9 @@ def da(
     if s_key == "panbiota_sample":
         outputs.append("obs/panbiota_sample")
 
+    # Fulcrum returns all-ones FDR when it had no null to draw from (empty latent, or e.g. 1-vs-1 donors).
+    untested = res.calibration_regime == "empty_latent" or getattr(res, "n_draws_used", None) == 0
+
     schema.record_step(
         target,
         step="da",
@@ -597,9 +622,11 @@ def da(
             "da_sig": f"obs/{schema.DA_SIG_KEY}",
         },
         extra_meta={
-            "n_sig_cells": int(res.da_sig.sum()),
+            "inference_status": "unavailable" if untested else "completed",
+            "n_sig_cells": None if untested else int(res.da_sig.sum()),
             "n_leaves": int(res.n_leaves),
             "calibration_regime": str(res.calibration_regime),
+            **_doublet_prob_meta(target),
         },
     )
     return (target, res) if return_result else target
@@ -752,6 +779,7 @@ def de(
         "n_genes": int(len(de_table)),
         "n_sig_fdr05": n_sig,
         "isocline_mode": str(diag.get("mode", "unknown")),
+        **_doublet_prob_meta(target),
     }
     if diag.get("block_mode") is not None:
         meta["block_mode"] = str(diag["block_mode"])
@@ -1108,6 +1136,7 @@ def grn(
             "n_tfs": len(res.tf_names),
             "n_genes": len(res.gene_names),
             "n_selected_edges": n_edges,
+            **_doublet_prob_meta(target),
         },
     )
     return (target, res) if return_result else target
@@ -1238,7 +1267,11 @@ def spatial(
         outputs=outputs,
         elapsed_s=time.perf_counter() - t0,
         slots_written=slots,
-        extra_meta={"n_domains": int(target.obs[schema.SPATIAL_DOMAIN_KEY].nunique())},
+        extra_meta={
+            # As in pb.grn, the status tracks the hypothesis tests (SVGs); domains are always computed.
+            "inference_status": "completed" if run_svgs else "disabled",
+            "n_domains": int(target.obs[schema.SPATIAL_DOMAIN_KEY].nunique()),
+        },
     )
     return (target, model) if return_model else target
 
@@ -1448,6 +1481,7 @@ def segment(
         elapsed_s=time.perf_counter() - t0,
         slots_written={"counts": f"layers/{schema.COUNTS_LAYER}", "spatial": "obsm/spatial"},
         extra_meta={
+            "inference_status": "completed" if res.n_cells else "unavailable",
             "n_cells": int(res.n_cells),
             "n_transcripts": int(res.n_transcripts),
             "assigned_fraction": round(float(res.assigned_fraction), 6),
