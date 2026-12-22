@@ -203,3 +203,7 @@ PANBIOTA pins fixed minimum versions for resolved upstream issues (`meniscus-sc>
 ## License
 
 MIT License — see [LICENSE](LICENSE). Copyright (c) 2026 Alexander Tarashansky, OpenEvidence.
+
+## Known Issues
+
+- Known issue (0.3.0): when you pass your own design to `pb.da`, or a formula to `pb.run_scrna`, the abundance test uses the first term of the formula, not `condition`. List the condition first (`~ condition + batch`) or pass `contrast="condition"` to `pb.da`. Conditions with three or more levels need an explicit contrast. Fixed on main.
