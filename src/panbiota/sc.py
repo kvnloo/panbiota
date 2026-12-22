@@ -594,7 +594,8 @@ def da(
                 stacklevel=2,
             )
         fit_kwargs["block_key"] = block_key
-    res = fulcrum.fit(target, **fit_kwargs)
+    with schema.numpy_backed(target, "obs"):  # Patsy rejects nullable dtypes in categorical terms.
+        res = fulcrum.fit(target, **fit_kwargs)
 
     target.obs[schema.DA_LFC_KEY] = target.obs["fulcrum_da_lfc"]
     target.obs[schema.DA_FDR_KEY] = target.obs["fulcrum_da_fdr"]
@@ -752,19 +753,22 @@ def de(
         basis_rep = basis
 
     eff_backend = _resolve_isocline_backend(backend)
-    res = isocline.de(
-        target,
-        donor_key=d_key,
-        formula=formula_str,
-        contrast=contrast_val,
-        basis=basis_rep,
-        strata_key=strata_key,
-        layer=c_layer,
-        donor_metadata=donor_metadata,
-        compute_stratum_shrink=compute_stratum_shrink,
-        backend=eff_backend,
-        **extra_de_kwargs,
-    )
+    if donor_metadata is not None:
+        donor_metadata = donor_metadata.assign(**schema.nullable_to_numpy(donor_metadata))
+    with schema.numpy_backed(target, "obs"):
+        res = isocline.de(
+            target,
+            donor_key=d_key,
+            formula=formula_str,
+            contrast=contrast_val,
+            basis=basis_rep,
+            strata_key=strata_key,
+            layer=c_layer,
+            donor_metadata=donor_metadata,
+            compute_stratum_shrink=compute_stratum_shrink,
+            backend=eff_backend,
+            **extra_de_kwargs,
+        )
 
     de_table = res.table.copy()
     if "gene" in de_table.columns:
@@ -854,20 +858,25 @@ def _resolve_grn_tf_names(
     genes = [str(g) for g in gene_names]
     if tf_names is None:
         return genes
-    gene_set = set(genes)
-    resolved: list[str] = []
+    gene_to_idx = {g: i for i, g in enumerate(genes)}
+    resolved: Dict[int, str] = {}  # Keyed by column so repeated TFs collapse as they do in Nomos.
     for t in tf_names:
         if isinstance(t, (int, np.integer)) and not isinstance(t, (bool, np.bool_)):
             ti = int(t)
             if 0 <= ti < len(genes):
-                resolved.append(genes[ti])
+                resolved.setdefault(ti, genes[ti])
         else:
             ts = str(t)
-            if ts in gene_set:
-                resolved.append(ts)
+            if ts in gene_to_idx:
+                if len(gene_to_idx) < len(genes) and genes.count(ts) > 1:
+                    raise ValueError(
+                        f"`tf_names` entry {ts!r} matches several columns of `adata.var_names`; "
+                        "pass its integer column index or make the names unique."
+                    )
+                resolved.setdefault(gene_to_idx[ts], ts)
     if not resolved:
         raise ValueError("None of the supplied `tf_names` matched `adata.var_names`.")
-    return resolved
+    return list(resolved.values())
 
 
 def _align_grn_prior(
@@ -1056,9 +1065,9 @@ def grn(
     target = adata.copy() if copy else adata
     expr_layer = schema.resolve_counts_layer(target, layer=layer)
 
+    gene_names = [str(g) for g in target.var_names]
+    resolved_tfs = _resolve_grn_tf_names(gene_names, tf_names)
     if isinstance(prior, pd.DataFrame):
-        gene_names = [str(g) for g in target.var_names]
-        resolved_tfs = _resolve_grn_tf_names(gene_names, tf_names)
         prior_arg, prior_aligned = _align_grn_prior(prior, resolved_tfs, gene_names)
     else:
         prior_arg, prior_aligned = prior, False

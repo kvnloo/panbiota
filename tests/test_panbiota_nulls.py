@@ -6,10 +6,14 @@ Covers the five mandatory null/invariance classes across PANBIOTA's integrated p
   Class 3: Multi-seed stability across >= 5 seeds
   Class 4: Role-swap symmetry on null pairs tested in both orders
   Class 5: Structureless inputs at >= 3 constant-density sizes per workflow
+
+Also covers schema drift: nullable dtypes, duplicate names, and read strand/mate order.
 """
 from __future__ import annotations
 
 import importlib.util
+from types import SimpleNamespace
+from unittest import mock
 
 import anndata as ad
 import numpy as np
@@ -109,8 +113,9 @@ def test_null_class1_depth_preserving_poisson_scrna():
     not _has("meniscus", "meridian", "fissure", "fulcrum", "isocline"),
     reason="scRNA backends not installed",
 )
-def test_null_class2_row_order_invariance_scrna():
-    """Class 2: Row-shuffling cells produces consistent end-to-end DA/DE/cluster results."""
+@pytest.mark.parametrize("axis", ["cells", "genes"])
+def test_null_class2_order_invariance_scrna(axis):
+    """Class 2: Shuffling cells or genes produces consistent end-to-end DA/DE/cluster results."""
     from sklearn.metrics import adjusted_rand_score
 
     rng = np.random.default_rng(42)
@@ -134,8 +139,8 @@ def test_null_class2_row_order_invariance_scrna():
         obs=pd.DataFrame({"donor": donors, "condition": conds}, index=[f"c{i}" for i in range(n_cells)]),
         var=pd.DataFrame(index=[f"G{j}" for j in range(n_genes)]),
     )
-    perm = np.random.default_rng(7).permutation(n_cells)
-    a_shuf = a[perm].copy()
+    perm = np.random.default_rng(7).permutation(n_cells if axis == "cells" else n_genes)
+    a_shuf = a[perm].copy() if axis == "cells" else a[:, perm].copy()
 
     o1 = pb.run_scrna(a, condition="condition", donor="donor", run_traj=False, device="cpu", seed=0, copy=True)
     o2 = pb.run_scrna(a_shuf, condition="condition", donor="donor", run_traj=False, device="cpu", seed=0, copy=True)
@@ -147,6 +152,12 @@ def test_null_class2_row_order_invariance_scrna():
     de1 = set(o1.uns[schema.DE_UNS_KEY].loc[o1.uns[schema.DE_UNS_KEY]["padj"] < 0.05, "gene"])
     de2 = set(o2.uns[schema.DE_UNS_KEY].loc[o2.uns[schema.DE_UNS_KEY]["padj"] < 0.05, "gene"])
     assert len(de1 ^ de2) <= 2
+
+    status1, status2 = (
+        {h["step"]: h.get("meta", {}).get("inference_status") for h in schema.get_history(o)} for o in (o1, o2)
+    )
+    assert status1 == status2
+    assert status1["da"] == status1["de"] == "completed"
 
 
 @pytest.mark.skipif(
@@ -236,3 +247,135 @@ def test_null_class5_structureless_three_sizes():
             at_out = pb.run_atac(at_a, device="cpu", seed=0)
         assert at_out.obsm[schema.LATENT_KEY].shape == (n_cells, 0)
         assert at_out.uns[schema.PROVENANCE_KEY].get("null_abstention") is True
+
+
+def _paired_nullable(n_cells: int = 240) -> ad.AnnData:
+    """Paired design held in nullable columns, two of them with missing values."""
+    a = _make_homogeneous_scrna_null(n_cells, n_genes=40)
+    i = np.arange(n_cells)
+    a.obs["donor"] = pd.array(i % 6, dtype="Int64")
+    a.obs["condition"] = pd.array(i // 6 % 2 == 1, dtype="boolean")
+    a.obs["age"] = pd.array([None, *i[1:]], dtype="Int64")
+    a.obs["smoker"] = pd.array([None, *(i[1:] % 2 == 1)], dtype="boolean")
+    latent = np.random.default_rng(1).normal(size=(n_cells, 6)) + 2.0 * (i // 6 % 2)[:, None]
+    a.obsm[schema.LATENT_KEY] = latent.astype(np.float32)  # Shifted by condition so the DA field is nonzero.
+    return a
+
+
+@pytest.mark.parametrize("axis", ["obs", "var"])
+def test_write_h5ad_round_trips_nullable_columns(tmp_path, axis):
+    columns = {
+        "Float64": pd.array([0.5, None, 2.0, 0.5], dtype="Float64"),
+        "Int64": pd.array([1, None, 2, 1], dtype="Int64"),
+        "boolean": pd.array([True, None, False, True], dtype="boolean"),
+    }
+    if hasattr(getattr(ad, "settings", None), "allow_write_nullable_strings"):  # anndata >= 0.11
+        columns["string"] = pd.array(["a", None, "b", "a"], dtype="string")
+        columns["category"] = pd.Categorical(columns["string"])
+    a = ad.AnnData(np.ones((4, 4), dtype=np.float32))
+    for name, values in columns.items():
+        getattr(a, axis)[name] = values
+    view = a[:, :]
+    for i, obj in enumerate((view, a)):
+        schema.write_h5ad(obj, tmp_path / f"{i}.h5ad")
+        back = getattr(ad.read_h5ad(tmp_path / f"{i}.h5ad"), axis)
+        assert back["Float64"].dtype == np.float64
+        for name, values in columns.items():
+            assert back[name].isna().tolist() == [False, True, False, False]
+            assert back[name].dropna().tolist() == pd.Series(values).dropna().tolist()
+    assert view.is_view
+    assert isinstance(getattr(a, axis)["Float64"].dtype, pd.Float64Dtype)
+
+
+@pytest.mark.parametrize("step", ["da", "de"])
+def test_backends_receive_numpy_design_columns(step):
+    a = _paired_nullable()
+    before = a.obs.copy()
+    seen = {}
+
+    def backend(target, **_):
+        seen.update(target.obs.dtypes)
+        raise RuntimeError("stop")
+
+    fake = (SimpleNamespace(fit=backend, de=backend), pb.TOOLS_BY_KEY[step], "0")
+    with mock.patch("panbiota.sc.load_backend", return_value=fake), pytest.raises(RuntimeError, match="stop"):
+        getattr(pb, step)(a, condition="condition", donor="donor")
+    assert [seen[c] for c in ("donor", "condition", "age", "smoker")] == [np.int64, bool, np.float64, object]
+    pd.testing.assert_frame_equal(a.obs[before.columns], before)
+
+
+@pytest.mark.skipif(not _has("fulcrum", "isocline"), reason="DA/DE backends not installed")
+@pytest.mark.parametrize("drift", ["nullable", "duplicate_names"])
+def test_live_da_de_unchanged_by_schema_drift(drift):
+    """Nullable columns or duplicate cell/gene names give exactly the NumPy, unique-name statistics."""
+    drifted = _paired_nullable()
+    plain = drifted.copy()
+    plain.obs = plain.obs[["donor", "condition"]].astype({"donor": np.int64, "condition": bool})
+    if drift == "duplicate_names":
+        drifted = plain.copy()
+        drifted.obs_names = ["c0", "c0", *plain.obs_names[2:]]
+        drifted.var_names = ["G0", "G0", *plain.var_names[2:]]
+    lfc, tables = [], []
+    for a in (plain, drifted):
+        pb.da(a, condition="condition", donor="donor", device="cpu")
+        pb.de(a, condition="condition", donor="donor", backend="cpu")
+        lfc.append(a.obs[schema.DA_LFC_KEY].to_numpy())
+        tables.append(a.uns[schema.DE_UNS_KEY].select_dtypes("number").to_numpy())
+    assert np.ptp(lfc[0]) > 0
+    np.testing.assert_array_equal(lfc[0], lfc[1])
+    np.testing.assert_array_equal(tables[0], tables[1])
+
+
+def test_grn_rejects_ambiguous_tf_name():
+    a = _make_homogeneous_scrna_null(12, n_genes=3)
+    a.var_names = ["G0", "G1", "G1"]
+    fit = mock.Mock(side_effect=RuntimeError("fitted"))
+    fake = (SimpleNamespace(fit=fit), pb.TOOLS_BY_KEY["grn"], "0")
+    with mock.patch("panbiota.sc.load_backend", return_value=fake):
+        with pytest.raises(ValueError, match="'G1' matches several columns"):
+            pb.grn(a, tf_names=["G0", "G1"])
+        with pytest.raises(RuntimeError, match="fitted"):
+            pb.grn(a, tf_names=["G0", 2])
+
+
+def test_live_grn_repeated_tf_with_dataframe_prior():
+    pytest.importorskip("nomos")
+    a = _make_homogeneous_scrna_null(120, n_genes=12)
+    prior = pd.DataFrame(np.random.default_rng(0).random((2, 12)), index=["G3", "G7"], columns=a.var_names)
+    weights = []
+    for tfs in (["G3", "G7"], ["G3", "G7", "G3", 7]):
+        _, res = pb.grn(a, tf_names=tfs, prior=prior, device="cpu", return_result=True)
+        assert list(res.tf_names) == ["G3", "G7"]
+        weights.append(np.asarray(res.weights))
+    np.testing.assert_array_equal(weights[0], weights[1])
+
+
+def test_live_denovo_assembly_strand_and_mate_swap(tmp_path):
+    pytest.importorskip("weft")
+    rng = np.random.default_rng(3)
+
+    def rc(seq):
+        return seq.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+
+    transcripts = ["".join(rng.choice(list("ACGT"), 900)) for _ in range(2)]
+    fragments = [t[s : s + 250] for t in transcripts for s in rng.integers(0, 651, size=600)]
+    mates = {"sense": [f[:100] for f in fragments], "antisense": [rc(f[-100:]) for f in fragments]}
+    for name, reads in mates.items():
+        (tmp_path / f"{name}.fq").write_text("".join(f"@r{i}\n{r}\n+\n{'I' * 100}\n" for i, r in enumerate(reads)))
+
+    def assemble(r1, r2, stranded):
+        out = tmp_path / "out.fa"
+        pb.assemble_transcriptome(
+            tmp_path / f"{r1}.fq", out, r2_paths=tmp_path / f"{r2}.fq", stranded=stranded, threads=1
+        )
+        return sorted("".join(rec.split("\n")[1:]) for rec in out.read_text().split(">")[1:])
+
+    forward = assemble("sense", "antisense", "forward")
+    assert len(forward) == 2 and all(any(c in t for t in transcripts) for c in forward)
+    assert assemble("antisense", "sense", "reverse") == forward
+    assert assemble("antisense", "sense", "forward") == sorted(map(rc, forward))
+    unstranded = [
+        sorted(min(c, rc(c)) for c in assemble(*pair, "auto"))
+        for pair in (("sense", "antisense"), ("antisense", "sense"))
+    ]
+    assert unstranded[0] == unstranded[1] == sorted(min(c, rc(c)) for c in forward)

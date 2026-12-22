@@ -1,8 +1,9 @@
 """Canonical AnnData slot contract and HDF5-safe append-only provenance ledger for PANBIOTA."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, Iterator, List, Mapping, Sequence
 
 # Canonical AnnData slot names
 COUNTS_LAYER = "counts"
@@ -268,15 +269,53 @@ def sanitize_uns_for_h5ad(obj: Any) -> Any:
     return obj
 
 
+def nullable_to_numpy(frame: Any, kinds: str = "biuf") -> Dict[str, Any]:
+    """Return NumPy versions of the nullable numeric/boolean columns of `frame`, keyed by name.
+
+    Missing values become NaN, or None in an object array for booleans, as in NumPy-backed columns.
+    """
+    from pandas.api.types import is_numeric_dtype
+
+    columns: Dict[str, Any] = {}
+    for name, dtype in frame.dtypes.items():
+        np_dtype = getattr(dtype, "numpy_dtype", None)  # Only pandas extension dtypes define this.
+        if np_dtype is None or not is_numeric_dtype(dtype) or np_dtype.kind not in kinds:
+            continue
+        na_value: Any = float("nan")
+        if np_dtype.kind != "f" and frame[name].isna().any():
+            np_dtype, na_value = (object, None) if np_dtype.kind == "b" else (float, na_value)
+        columns[name] = frame[name].to_numpy(dtype=np_dtype, na_value=na_value)
+    return columns
+
+
+@contextmanager
+def numpy_backed(adata: Any, *axes: str, kinds: str = "biuf") -> Iterator[None]:
+    """Temporarily store nullable columns of `adata.obs`/`adata.var` as NumPy, then restore them."""
+    saved = []
+    try:
+        for axis in axes:
+            for name, values in nullable_to_numpy(getattr(adata, axis), kinds).items():
+                saved.append((axis, name, getattr(adata, axis)[name].array))
+                getattr(adata, axis)[name] = values
+        yield
+    finally:
+        for axis, name, original in saved:
+            getattr(adata, axis)[name] = original
+
+
 def write_h5ad(adata: Any, path: Any, **kwargs: Any) -> None:
     """Write an AnnData object to `.h5ad` safely across pandas 2.x/3.x and anndata 0.10-0.14+.
 
     On anndata 0.13.x (notably with pandas 2.3+ nullable `StringDtype` columns or arrays),
     `adata.write_h5ad()` raises unless `anndata.settings.allow_write_nullable_strings` is
     enabled. This helper scopes that setting temporarily (restoring its prior value) and
-    sanitizes any nested list-of-dict metadata in `adata.uns["rheon"]` if present.
+    sanitizes any nested list-of-dict metadata in `adata.uns["rheon"]` if present. Nullable float
+    `obs`/`var` columns, which anndata cannot write, are stored as NumPy floats with NaN.
     """
     import anndata as ad
+
+    if adata.is_view and any(nullable_to_numpy(df, "f") for df in (adata.obs, adata.var)):
+        adata = adata.copy()  # Swapping columns in place would turn the caller's view into a copy.
 
     if "rheon" in adata.uns:
         adata.uns["rheon"] = sanitize_uns_for_h5ad(adata.uns["rheon"])
@@ -287,7 +326,8 @@ def write_h5ad(adata: Any, path: Any, **kwargs: Any) -> None:
     try:
         if has_flag and not prev:
             settings.allow_write_nullable_strings = True
-        adata.write_h5ad(path, **kwargs)
+        with numpy_backed(adata, "obs", "var", kinds="f"):
+            adata.write_h5ad(path, **kwargs)
     finally:
         if has_flag:
             settings.allow_write_nullable_strings = prev
