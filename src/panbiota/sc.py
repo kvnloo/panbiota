@@ -7,7 +7,7 @@ import re
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
 from ._registry import load_backend
 from . import schema
@@ -19,6 +19,62 @@ def _patsy_term(col: str) -> str:
         return col
     escaped = col.replace("\\", "\\\\").replace('"', '\\"')
     return f'Q("{escaped}")'
+
+
+def _formula_columns(formula: str | None, available: Any) -> list[Any] | None:
+    """Return columns from `available` referenced in a Patsy `formula`, or None if unparseable."""
+    if not formula:
+        return []
+    import ast
+    import io
+    import tokenize
+
+    cols: list[Any] = []
+    seen: set[Any] = set()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(formula).readline):
+            if tok.type == tokenize.NAME:
+                name: Any = tok.string
+            elif tok.type == tokenize.STRING:
+                name = ast.literal_eval(tok.string)
+            elif getattr(tokenize, "FSTRING_START", None) == tok.type:
+                return None
+            else:
+                continue
+            if name in available and name not in seen:
+                seen.add(name)
+                cols.append(name)
+    except (tokenize.TokenError, IndentationError, SyntaxError, ValueError):
+        return None
+    return cols
+
+
+def _active_obs_columns(obs: Any, formula: str | None, *keys: Any) -> list[Any] | None:
+    """Collect active `obs` columns from explicit keys and a Patsy formula (None => all)."""
+    available = obs.columns
+    formula_cols = _formula_columns(formula, available)
+    if formula_cols is None:
+        return None
+    cols: list[Any] = []
+    seen: set[Any] = set()
+    for name in (*keys, *formula_cols):
+        if name is not None and name in available and name not in seen:
+            seen.add(name)
+            cols.append(name)
+    return cols
+
+
+def _numpy_backed_frame(frame: Any) -> Any:
+    """Return a copy of `frame` with nullable numeric/boolean columns stored as NumPy, if any."""
+    if frame is None or not hasattr(frame, "dtypes"):
+        return frame
+    updates = schema.nullable_to_numpy(frame)
+    if not updates:
+        return frame
+    out = frame.copy()
+    for col, values in updates.items():
+        out[col] = values
+    return out
 
 
 def _condition_contrast(design: str, condition: str) -> str:
@@ -594,7 +650,10 @@ def da(
                 stacklevel=2,
             )
         fit_kwargs["block_key"] = block_key
-    with schema.numpy_backed(target, "obs"):  # Patsy rejects nullable dtypes in categorical terms.
+    obs_cols = _active_obs_columns(
+        target.obs, design_str, s_key, donor, sample_key, condition, block_key
+    )
+    with schema.numpy_backed(target, "obs", columns=obs_cols):  # Patsy rejects nullable dtypes in categorical terms.
         res = fulcrum.fit(target, **fit_kwargs)
 
     target.obs[schema.DA_LFC_KEY] = target.obs["fulcrum_da_lfc"]
@@ -753,9 +812,11 @@ def de(
         basis_rep = basis
 
     eff_backend = _resolve_isocline_backend(backend)
-    if donor_metadata is not None:
-        donor_metadata = donor_metadata.assign(**schema.nullable_to_numpy(donor_metadata))
-    with schema.numpy_backed(target, "obs"):
+    donor_metadata = _numpy_backed_frame(donor_metadata)
+    obs_cols = _active_obs_columns(
+        target.obs, formula_str, d_key, donor, donor_key, condition, strata_key, block
+    )
+    with schema.numpy_backed(target, "obs", columns=obs_cols):
         res = isocline.de(
             target,
             donor_key=d_key,
@@ -840,7 +901,7 @@ def de_bulk(
     isocline, _, _ = load_backend("de", caller="pb.de_bulk")
     return isocline.bulk(
         counts=counts,
-        metadata=metadata,
+        metadata=_numpy_backed_frame(metadata),
         formula=formula,
         contrast=contrast,
         gene_names=gene_names,
@@ -1023,7 +1084,7 @@ def _sanitize_nomos_covariate(
 def grn(
     adata: Any,
     *,
-    tf_names: Optional[Sequence[str | int]] = None,
+    tf_names: Optional[Iterable[str | int]] = None,
     layer: str | None = None,
     pseudotime: Optional[str | Any] = None,
     use_pseudotime: bool = False,
@@ -1066,10 +1127,14 @@ def grn(
     expr_layer = schema.resolve_counts_layer(target, layer=layer)
 
     gene_names = [str(g) for g in target.var_names]
-    resolved_tfs = _resolve_grn_tf_names(gene_names, tf_names)
+    if tf_names is not None:
+        tf_names = list(tf_names)
     if isinstance(prior, pd.DataFrame):
+        resolved_tfs = _resolve_grn_tf_names(gene_names, tf_names)
         prior_arg, prior_aligned = _align_grn_prior(prior, resolved_tfs, gene_names)
     else:
+        if gene_names:
+            _resolve_grn_tf_names(gene_names, tf_names)
         prior_arg, prior_aligned = prior, False
 
     if pseudotime is not None:

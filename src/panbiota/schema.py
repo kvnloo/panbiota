@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, Mapping, Sequence
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Sequence
 
 # Canonical AnnData slot names
 COUNTS_LAYER = "counts"
@@ -269,38 +269,100 @@ def sanitize_uns_for_h5ad(obj: Any) -> Any:
     return obj
 
 
-def nullable_to_numpy(frame: Any, kinds: str = "biuf") -> Dict[str, Any]:
+def nullable_to_numpy(
+    frame: Any,
+    kinds: str = "biuf",
+    columns: Iterable[Any] | None = None,
+) -> Dict[Any, Any]:
     """Return NumPy versions of the nullable numeric/boolean columns of `frame`, keyed by name.
 
     Missing values become NaN, or None in an object array for booleans, as in NumPy-backed columns.
+    Duplicate column names are skipped because `frame[name]` is ambiguous.
     """
-    from pandas.api.types import is_numeric_dtype
+    import pandas as pd
+    from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
-    columns: Dict[str, Any] = {}
-    for name, dtype in frame.dtypes.items():
-        np_dtype = getattr(dtype, "numpy_dtype", None)  # Only pandas extension dtypes define this.
-        if np_dtype is None or not is_numeric_dtype(dtype) or np_dtype.kind not in kinds:
+    names = frame.columns if columns is None else columns
+    converted: Dict[Any, Any] = {}
+    seen: set[Any] = set()
+    for name in names:
+        if name in seen or name not in frame.columns:
             continue
-        na_value: Any = float("nan")
-        if np_dtype.kind != "f" and frame[name].isna().any():
-            np_dtype, na_value = (object, None) if np_dtype.kind == "b" else (float, na_value)
-        columns[name] = frame[name].to_numpy(dtype=np_dtype, na_value=na_value)
-    return columns
+        seen.add(name)
+        col = frame[name]
+        if not isinstance(col, pd.Series):
+            continue
+        dtype = col.dtype
+        np_dtype = getattr(dtype, "numpy_dtype", None)  # Only pandas extension dtypes define this.
+        if (
+            np_dtype is None
+            or not (is_numeric_dtype(dtype) or is_bool_dtype(dtype))
+            or np_dtype.kind not in kinds
+        ):
+            continue
+        if np_dtype.kind == "f":
+            converted[name] = col.to_numpy(dtype=np_dtype, na_value=float("nan"))
+        elif col.isna().any():
+            if np_dtype.kind == "b":
+                converted[name] = col.to_numpy(dtype=object, na_value=None)
+            else:
+                converted[name] = col.to_numpy(dtype=float, na_value=float("nan"))
+        else:
+            converted[name] = col.to_numpy(dtype=np_dtype)
+    return converted
+
+
+def _same_numpy_column(frame: Any, name: Any, placed: Any, expected: Any) -> bool:
+    """Return True only when `frame[name]` still holds the unmodified swapped-in NumPy array."""
+    import numpy as np
+    import pandas as pd
+
+    if name not in frame.columns:
+        return False
+    col = frame[name]
+    if not isinstance(col, pd.Series) or col.dtype != placed.dtype:
+        return False
+    cur = col.to_numpy(copy=False)
+    cur_base = cur if cur.base is None else cur.base
+    placed_base = placed if placed.base is None else placed.base
+    same_backing = (
+        (cur_base is placed_base and cur.ctypes.data == placed.ctypes.data)
+        or bool(cur.size and np.shares_memory(cur, placed))
+    )
+    if not same_backing:
+        return False
+    if cur.dtype == object:
+        return len(cur) == len(expected) and all(a is b for a, b in zip(cur, expected))
+    return bool(np.array_equal(cur, expected, equal_nan=cur.dtype.kind == "f"))
 
 
 @contextmanager
-def numpy_backed(adata: Any, *axes: str, kinds: str = "biuf") -> Iterator[None]:
-    """Temporarily store nullable columns of `adata.obs`/`adata.var` as NumPy, then restore them."""
+def numpy_backed(
+    adata: Any,
+    *axes: str,
+    kinds: str = "biuf",
+    columns: Iterable[Any] | None = None,
+) -> Iterator[None]:
+    """Temporarily store nullable columns of `adata.obs`/`adata.var` as NumPy, then restore untouched ones."""
+    import numpy as np
+
+    col_list = None if columns is None else list(columns)
     saved = []
     try:
         for axis in axes:
-            for name, values in nullable_to_numpy(getattr(adata, axis), kinds).items():
-                saved.append((axis, name, getattr(adata, axis)[name].array))
-                getattr(adata, axis)[name] = values
+            frame = getattr(adata, axis)
+            for name, values in nullable_to_numpy(frame, kinds, columns=col_list).items():
+                original = frame[name].array
+                frame[name] = values
+                placed = frame[name].to_numpy(copy=False)
+                expected = values.copy() if np.shares_memory(placed, values) else values
+                saved.append((axis, name, original, placed, expected))
         yield
     finally:
-        for axis, name, original in saved:
-            getattr(adata, axis)[name] = original
+        for axis, name, original, placed, expected in saved:
+            frame = getattr(adata, axis)
+            if _same_numpy_column(frame, name, placed, expected):
+                frame[name] = original
 
 
 def write_h5ad(adata: Any, path: Any, **kwargs: Any) -> None:
