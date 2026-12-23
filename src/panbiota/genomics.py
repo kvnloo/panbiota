@@ -311,19 +311,22 @@ def index_proteins(
     models: Any | None = None,
     model_dir: str | Path | None = None,
     device: str = "auto",
-    chunk_size: int = 8192,
-    seed_stride: int = 1,
+    chunk_size: int | None = None,
 ) -> Any:
-    """Build a structure-aware PARALLAX protein target index."""
+    """Build a structure-aware PARALLAX protein target index.
+
+    `chunk_size` is the number of proteins encoded per batch (PARALLAX `encode_chunk`); `None`
+    keeps the PARALLAX default.
+    """
     parallax, _, _ = load_backend("search", caller="pb.index_proteins")
+    kwargs: Dict[str, Any] = {} if chunk_size is None else {"encode_chunk": chunk_size}
     return parallax.index(
         target_fasta=target_fasta,
         out_dir=out_dir,
         models=models,
         model_dir=model_dir,
         device=device,
-        chunk_size=chunk_size,
-        seed_stride=seed_stride,
+        **kwargs,
     )
 
 

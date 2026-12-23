@@ -1101,3 +1101,34 @@ def test_genomics_tree_pipelines_handle_gzipped_protein_db_and_skip_unmatched_db
     with mock.patch("panbiota.pipelines._genomics.annotate", return_value="ok"),          mock.patch("panbiota.pipelines._genomics.search", return_value=[]),          mock.patch("panbiota.pipelines._read_fasta_dict", side_effect=AssertionError("should not read DB on 0 hits")):
         res0 = pb.run_genomics("genome_to_tree", genome_fasta=tmp_path / "g.fa", protein_db=db_gz, out_dir=tmp_path / "g2t")
     assert res0["selected_sequences"] == 0 and res0["tree"] is None
+
+
+@pytest.mark.parametrize("chunk_size, expected", [(None, 8192), (16, 16)])
+def test_index_proteins_matches_parallax_index_signature(tmp_path: Path, chunk_size, expected):
+    calls = []
+
+    # Signature of `parallax.index` since parallax-align 0.8.0.
+    def fake_index(
+        target_fasta, out_dir, model_dir=None, device="auto", models=None,
+        block_aa_limit=None, encode_chunk=8192, resume=False, quiet=False,
+    ):
+        calls.append((target_fasta, out_dir, model_dir, device, models, encode_chunk))
+        return "index"
+
+    fake_mod = SimpleNamespace(index=fake_index)
+    kwargs = {} if chunk_size is None else {"chunk_size": chunk_size}
+    with mock.patch("panbiota.genomics.load_backend", return_value=(fake_mod, pb.TOOLS_BY_KEY["search"], "0.10.2")):
+        out = pb.index_proteins("db.faa", tmp_path, models="m", model_dir="md", device="cpu", **kwargs)
+
+    assert out == "index"
+    assert calls == [("db.faa", tmp_path, "md", "cpu", "m", expected)]
+
+
+def test_index_proteins_binds_to_installed_parallax(tmp_path: Path):
+    """Check the call against the installed `parallax.index` signature without loading model weights."""
+    pytest.importorskip("parallax")
+    with mock.patch("parallax.index", autospec=True, return_value="index") as index:
+        assert pb.index_proteins("db.faa", tmp_path) == "index"
+        assert "encode_chunk" not in index.call_args.kwargs
+        assert pb.index_proteins("db.faa", tmp_path, chunk_size=16) == "index"
+        assert index.call_args.kwargs["encode_chunk"] == 16
