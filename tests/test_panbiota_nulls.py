@@ -257,8 +257,10 @@ def _paired_nullable(n_cells: int = 240) -> ad.AnnData:
     a.obs["condition"] = pd.array(i // 6 % 2 == 1, dtype="boolean")
     a.obs["age"] = pd.array([None, *i[1:]], dtype="Int64")
     a.obs["smoker"] = pd.array([None, *(i[1:] % 2 == 1)], dtype="boolean")
-    latent = np.random.default_rng(1).normal(size=(n_cells, 6)) + 2.0 * (i // 6 % 2)[:, None]
-    a.obsm[schema.LATENT_KEY] = latent.astype(np.float32)  # Shifted by condition so the DA field is nonzero.
+    latent = np.random.default_rng(1).normal(size=(n_cells, 6))
+    # One cell state is 30% of each donor's cells in one condition and 70% in the other, so the DA field is nonzero.
+    latent[i // 12 % 10 < np.where(i // 6 % 2 == 1, 7, 3), 0] += 6.0
+    a.obsm[schema.LATENT_KEY] = latent.astype(np.float32)
     return a
 
 
