@@ -1037,9 +1037,21 @@ def _rheon_summary_uncertainty(adata: Any) -> str | None:
     return None
 
 
+def _recorded_rheon_uncertainty(adata: Any) -> str | None:
+    """Return the Rheon reason code of the latest `traj` step in panbiota's provenance history."""
+    for record in reversed(schema.get_history(adata)):
+        if record.get("step") == "traj":
+            reason = (record.get("meta") or {}).get("pseudotime_uncertainty")
+            # Constant/NaN pseudotime is rechecked against the live column, so an old record of it is ignored.
+            return reason if str(reason).startswith("rheon_") else None
+    return None
+
+
 def _check_rheon_pseudotime_uncertainty(adata: Any, pt_key: str) -> str | None:
     """Return a reason code if canonical Rheon pseudotime is abstained or direction-unidentifiable."""
     reason = _rheon_summary_uncertainty(adata)
+    if reason is None and "rheon" not in adata.uns:
+        reason = _recorded_rheon_uncertainty(adata)
     if reason is not None:
         return reason
     if pt_key in adata.obs.columns and not _has_varying_finite_pseudotime(adata, pt_key):

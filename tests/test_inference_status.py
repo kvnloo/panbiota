@@ -202,3 +202,63 @@ def test_doublet_summary_is_recorded_without_mutation(tmp_path, step, backend, p
     kwargs = {"tf_names": ["g0"]} if step == "grn" else {"donor": "donor", "condition": "condition"}
     assert _meta(tmp_path, step, backend, adata, **kwargs).get("doublet_prob") == expected
     pd.testing.assert_frame_equal(adata.obs[before.columns], before)
+
+
+def _flagged_traj(adata, identifiable):
+    def fit_anndata(target, **_):
+        target.obs["rheon_pseudotime"] = np.linspace(0, 1, target.n_obs)
+        target.uns["rheon"] = {"summary": {"components": {"0": {"orientation_identifiable": identifiable}}}}
+        return target, None
+
+    with mock.patch("panbiota.sc.load_backend", return_value=(NS(fit_anndata=fit_anndata), pb.TOOLS_BY_KEY["traj"], "0")):
+        return pb.traj(adata)
+
+
+def _grn_pseudotime(adata, **kwargs):
+    """(pseudotime handed to Nomos, warning messages)."""
+    seen = {}
+
+    def fit(target, pseudotime=None, **_):
+        seen["pseudotime"] = pseudotime
+        return GRN.fit()
+
+    with mock.patch("panbiota.sc.load_backend", return_value=(NS(fit=fit), pb.TOOLS_BY_KEY["grn"], "0")):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            pb.grn(adata, tf_names=["g0"], **kwargs)
+    return seen["pseudotime"], [str(w.message) for w in caught]
+
+
+@pytest.mark.parametrize("reload", [False, True])
+def test_grn_reads_orientation_flag_from_history_when_uns_rheon_is_missing(tmp_path, reload):
+    adata = _flagged_traj(_adata(), identifiable=False)
+    del adata.uns["rheon"]
+    if reload:
+        schema.write_h5ad(adata, tmp_path / "out.h5ad")
+        adata = ad.read_h5ad(tmp_path / "out.h5ad")
+
+    pseudotime, said = _grn_pseudotime(adata, use_pseudotime=True)
+
+    assert pseudotime is None
+    assert any("rheon_orientation_unidentifiable" in m for m in said)
+
+
+def test_grn_uses_latest_traj_record_not_an_older_flag():
+    adata = _flagged_traj(_flagged_traj(_adata(), identifiable=False), identifiable=True)
+    del adata.uns["rheon"]
+
+    pseudotime, said = _grn_pseudotime(adata, use_pseudotime=True)
+
+    assert pseudotime == schema.PSEUDOTIME_KEY
+    assert not any("rheon_" in m for m in said)
+
+
+def test_grn_old_flag_does_not_block_a_user_pseudotime_column():
+    adata = _flagged_traj(_adata(), identifiable=False)
+    del adata.uns["rheon"]
+    adata.obs["dpt_pseudotime"] = np.linspace(0, 1, adata.n_obs)
+
+    pseudotime, said = _grn_pseudotime(adata, pseudotime="dpt_pseudotime")
+
+    assert pseudotime == "dpt_pseudotime"
+    assert not any("rheon_" in m for m in said)
