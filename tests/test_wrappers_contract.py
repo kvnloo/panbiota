@@ -1132,3 +1132,31 @@ def test_index_proteins_binds_to_installed_parallax(tmp_path: Path):
         assert "encode_chunk" not in index.call_args.kwargs
         assert pb.index_proteins("db.faa", tmp_path, chunk_size=16) == "index"
         assert index.call_args.kwargs["encode_chunk"] == 16
+
+
+@pytest.mark.parametrize("mode", ["tblastn", "tblastx"])
+def test_translated_subject_search_matches_parallax_signature(mode):
+    # Shared part of the `parallax.tblastn` and `parallax.tblastx` signatures since parallax-align 0.8.0.
+    def fake(
+        query, subject, out_tsv=None, model_dir=None, device="auto", models=None, evalue=10.0,
+        max_target_seqs=500, genetic_code=1, outfmt=None, quiet=False, return_stats=False,
+    ):
+        return locals()
+
+    settings = dict(
+        out_tsv="o.tsv", model_dir="weights", device="cpu", models="m", evalue=1.0, max_target_seqs=3, return_stats=True
+    )
+    fake_mod = SimpleNamespace(**{mode: fake})
+    with mock.patch("panbiota.genomics.load_backend", return_value=(fake_mod, pb.TOOLS_BY_KEY["search"], "0.10.2")):
+        got = pb.search("q", "s", mode=mode, **settings)
+        assert {k: got[k] for k in ("query", "subject", *settings)} == {"query": "q", "subject": "s", **settings}
+        with pytest.raises(TypeError, match="use_joint_channel"):
+            pb.search("q", "s", mode=mode, use_joint_channel=False)
+
+
+@pytest.mark.parametrize("mode", ["blastx", "blastp", "tblastn", "tblastx"])
+def test_search_binds_to_installed_parallax(mode):
+    """Check the call against the installed PARALLAX signature without loading model weights."""
+    pytest.importorskip("parallax")
+    with mock.patch(f"parallax.{mode}", autospec=True, return_value=[]):
+        assert pb.search("q.fa", "target", mode=mode) == []

@@ -356,6 +356,8 @@ def search(
     if mode in ("tblastn", "tblastx"):
         if kwargs:
             raise TypeError(f"Unexpected keyword arguments for mode={mode!r}: {', '.join(sorted(kwargs))}")
+        if not use_joint_channel:
+            raise TypeError(f"PARALLAX has no use_joint_channel option for mode={mode!r}")
         fn = getattr(parallax, mode)
         return fn(
             query_fasta,
@@ -366,7 +368,6 @@ def search(
             device=device,
             evalue=evalue,
             max_target_seqs=max_target_seqs,
-            use_joint_channel=use_joint_channel,
             return_stats=return_stats,
         )
 
