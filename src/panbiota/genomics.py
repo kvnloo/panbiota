@@ -422,26 +422,32 @@ def tree(
     *,
     alphabet: str = "auto",
     device: str = "auto",
-    use_indel_model: bool = True,
-    use_c20_model: bool = False,
-    collapse_polytomies: bool = False,
-    min_support_collapse: float = 0.5,
+    use_indel_model: bool | None = None,
+    use_c20_model: bool | None = None,
+    collapse_polytomies: bool | None = None,
+    min_support_collapse: float | None = None,
 ) -> Any:
     """Infer a maximum-likelihood phylogenetic tree with CLADON.
+
+    Model and collapse options left as `None` use the defaults of the installed CLADON, as in
+    `pb.align_and_tree`.
 
     Caution: Tree topology shows alignment column-order dependence and star-tree branch supports
     can be overconfident; see https://github.com/openevidence/cladon#known-issues.
     """
     cladon, _, _ = load_backend("align", caller="pb.tree")
     arg = str(aligned) if isinstance(aligned, Path) else aligned
+    options = {
+        "use_indel_model": use_indel_model,
+        "use_c20_model": use_c20_model,
+        "collapse_polytomies": collapse_polytomies,
+        "min_support_collapse": min_support_collapse,
+    }
     return cladon.infer_tree(
         arg,
         alphabet=alphabet,
         device=device,
-        use_indel_model=use_indel_model,
-        use_c20_model=use_c20_model,
-        collapse_polytomies=collapse_polytomies,
-        min_support_collapse=min_support_collapse,
+        **{name: value for name, value in options.items() if value is not None},
     )
 
 

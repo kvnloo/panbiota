@@ -244,6 +244,47 @@ def test_live_genomics_scansion_parallax_cladon_handoff(tmp_path: Path):
     assert ";" in res["tree"].newick
 
 
+def _make_gapped_family(letters: str, n_seqs: int = 16, length: int = 240, seed: int = 0) -> list[tuple[str, str]]:
+    """Evolve one random sequence along a random tree with substitutions and short deletions."""
+    rng = np.random.default_rng(seed)
+    alphabet = np.array(list(letters))
+    lineages = [rng.choice(alphabet, size=length)]
+    while len(lineages) < n_seqs:
+        parent = lineages.pop(int(rng.integers(len(lineages))))
+        for _ in range(2):
+            child = parent.copy()
+            mutated = rng.random(child.size) < 0.12
+            child[mutated] = rng.choice(alphabet, size=int(mutated.sum()))
+            start = int(rng.integers(child.size - 12))
+            lineages.append(np.delete(child, slice(start, start + int(rng.integers(3, 12)))))
+    return [(f"s{i:02d}", "".join(seq)) for i, seq in enumerate(lineages)]
+
+
+@pytest.mark.skipif(not _has("cladon"), reason="CLADON backend not installed")
+@pytest.mark.parametrize("letters", ["ACGT", "ACDEFGHIKLMNPQRSTVWY"], ids=["dna", "protein"])
+def test_live_tree_of_alignment_matches_align_and_tree(letters: str):
+    import cladon
+
+    records = _make_gapped_family(letters)
+    aligned = pb.align(records, device="cpu", run_null_calibration=False)
+    joint_aligned, joint = pb.align_and_tree(records, device="cpu", run_null_calibration=False)
+    assert aligned.aligned_seqs == joint_aligned.aligned_seqs
+    assert any("-" in seq for seq in aligned.aligned_seqs)
+
+    split = pb.tree(aligned, device="cpu")
+    direct = cladon.infer_tree(aligned, device="cpu")
+    assert split.newick == joint.newick == direct.newick
+    # Threaded sums can differ in the last bits between runs.
+    assert split.loglik == pytest.approx(joint.loglik, rel=1e-9)
+    assert split.loglik == pytest.approx(direct.loglik, rel=1e-9)
+
+    # Explicit options still reach CLADON and change the model on a gapped alignment.
+    by_indel = {v: pb.tree(aligned, device="cpu", use_indel_model=v).loglik for v in (True, False)}
+    for v, loglik in by_indel.items():
+        assert loglik == pytest.approx(cladon.infer_tree(aligned, device="cpu", use_indel_model=v).loglik, rel=1e-9)
+    assert abs(by_indel[True] - by_indel[False]) > 1.0
+
+
 @pytest.mark.skipif(
     not _has("vernier", "meniscus"),
     reason="VERNIER/Meniscus backends not installed",
