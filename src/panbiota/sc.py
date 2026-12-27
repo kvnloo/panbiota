@@ -1261,7 +1261,7 @@ def spatial(
     """Identify spatial domains, SVGs, and cell-cell signaling with SOLSTICE.
 
     Writes ``adata.obs["panbiota_spatial_domain"]`` and mirrors ``X_solstice`` to
-    ``adata.obsm["X_panbiota"]`` if not already populated.
+    ``adata.obsm["X_panbiota"]`` if absent or if it still matches the previous ``X_solstice``.
     """
     import numpy as np
     import scipy.sparse as sp
@@ -1272,6 +1272,20 @@ def spatial(
 
     t0 = time.perf_counter()
     target = adata.copy() if copy else adata
+    has_lr_pairs = lr_pairs is not None and len(lr_pairs) > 0
+    prev_lat_arr, prev_sol_arr = (
+        None if value is None or sp.issparse(value) else np.asarray(value)
+        for value in (target.obsm.get(schema.LATENT_KEY), target.obsm.get("X_solstice"))
+    )
+    owns_latent = (
+        prev_lat_arr is not None
+        and prev_sol_arr is not None
+        and prev_lat_arr.shape == prev_sol_arr.shape
+        # equal_nan raises TypeError on non-numeric data, such as a DataFrame of labels.
+        and np.issubdtype(prev_lat_arr.dtype, np.number)
+        and np.issubdtype(prev_sol_arr.dtype, np.number)
+        and np.array_equal(prev_lat_arr, prev_sol_arr, equal_nan=True)
+    )
     model = solstice.SOLSTICE(device=device, operator=operator, seed=seed)
 
     # Use SOLSTICE's exact raw-count detector so behavior is identical with or without scanpy.
@@ -1347,15 +1361,17 @@ def spatial(
     if do_norm and schema.COUNTS_LAYER in target.layers:
         outputs.append(f"layers/{schema.COUNTS_LAYER}")
         slots["counts"] = f"layers/{schema.COUNTS_LAYER}"
-    if schema.LATENT_KEY not in target.obsm:
+    if schema.LATENT_KEY not in target.obsm or owns_latent:
         target.obsm[schema.LATENT_KEY] = target.obsm["X_solstice"]
         outputs.append(f"obsm/{schema.LATENT_KEY}")
         slots["latent"] = f"obsm/{schema.LATENT_KEY}"
     if run_svgs:
         outputs.extend(["var/solstice_svg_pval", "var/solstice_svg_qval", "var/solstice_svg_category"])
-    for ccc_key in ("solstice_ccc", "solstice_ccc_downstream"):
-        if ccc_key in target.uns:
-            outputs.append(f"uns/{ccc_key}")
+    if has_lr_pairs:
+        if "solstice_ccc" in target.uns:
+            outputs.append("uns/solstice_ccc")
+        if prior_free and "solstice_ccc_downstream" in target.uns:
+            outputs.append("uns/solstice_ccc_downstream")
 
     schema.record_step(
         target,
@@ -1368,7 +1384,7 @@ def spatial(
         slots_written=slots,
         extra_meta={
             # As in pb.grn, the status tracks the hypothesis tests (SVGs and/or LR signaling); domains are always computed.
-            "inference_status": "completed" if (run_svgs or (lr_pairs is not None and len(lr_pairs) > 0)) else "disabled",
+            "inference_status": "completed" if (run_svgs or has_lr_pairs) else "disabled",
             "n_domains": int(target.obs[schema.SPATIAL_DOMAIN_KEY].nunique()),
         },
     )
