@@ -496,6 +496,11 @@ def traj(
     t0 = time.perf_counter()
 
     target = adata.copy() if copy else adata
+    if getattr(target, "isbacked", False) and getattr(getattr(target, "file", None), "_filemode", "r") == "r":
+        raise ValueError(
+            "pb.traj() cannot write trajectory results to a read-only backed AnnData "
+            "(backed='r'); reopen it with backed='r+' or call .to_memory() first."
+        )
     rep = schema.resolve_latent(target, use_rep=use_rep, allow_X=False)
     emb_key = schema.resolve_embedding(target, embedding_key=embedding_key)
     c_layer = schema.resolve_counts_layer(target, layer=counts_layer)
