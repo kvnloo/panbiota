@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -16,8 +17,28 @@ import panbiota as pb
 from panbiota import schema
 
 
+# isocline 1.0.0 renamed the labels it reports for within-block and between-block contrasts.
+_WITHIN = ("fixed_schur", "within")
+_BETWEEN = ("random_intercept", "between")
+
+
 def _has(mod: str) -> bool:
     return importlib.util.find_spec(mod) is not None
+
+
+def _recorded_block_modes(adata: ad.AnnData, path: Path) -> set[str]:
+    """Return the block_mode recorded in the latest history entry, before and after an h5ad round trip."""
+    schema.write_h5ad(adata, path)
+    return {schema.get_history(a)[-1]["meta"]["block_mode"] for a in (adata, ad.read_h5ad(path))}
+
+
+def _record_de_kwargs(real_de, calls: list[dict]):
+    """Wrap an ``isocline.de`` so that each call's keyword arguments are appended to `calls`."""
+    def de(target, **kwargs):
+        calls.append(kwargs)
+        return real_de(target, **kwargs)
+
+    return de
 
 
 def _make_multi_biopsy_adata(
@@ -270,10 +291,11 @@ def test_pp_sample_key_backward_compat_missing_column_and_legacy_backend(tmp_pat
     assert captured_missing == {}
 
 
-def test_de_forwards_block_and_records_provenance(tmp_path: Path):
+@pytest.mark.parametrize("block_mode", _WITHIN + _BETWEEN)
+def test_de_forwards_block_and_records_provenance(tmp_path: Path, block_mode: str):
     adata = _make_multi_biopsy_adata(n_donors=4, cells_per_biopsy=6, n_genes=4)
     captured: dict = {}
-    fake = _make_fake_isocline(captured, support_block=True, block_mode="fixed_schur")
+    fake = _make_fake_isocline(captured, support_block=True, block_mode=block_mode)
 
     with mock.patch("panbiota.sc.load_backend", return_value=(fake, pb.TOOLS_BY_KEY["de"], "0.3.3")):
         # 1. Explicit formula with biopsy-level donor_key and patient block.
@@ -291,14 +313,14 @@ def test_de_forwards_block_and_records_provenance(tmp_path: Path):
         assert captured["block"] == "donor"
         h = schema.get_history(out)[-1]
         assert h["inputs"]["block"] == "donor"
-        assert h["meta"]["block_mode"] == "fixed_schur"
+        assert h["meta"]["block_mode"] == block_mode
 
         p_h5 = tmp_path / "de_block.h5ad"
         schema.write_h5ad(out, p_h5)
         reloaded = ad.read_h5ad(p_h5)
         h_r = schema.get_history(reloaded)[-1]
         assert h_r["inputs"]["block"] == "donor"
-        assert h_r["meta"]["block_mode"] == "fixed_schur"
+        assert h_r["meta"]["block_mode"] == block_mode
 
         # 2. Auto-generated formula with biopsy-level donor_key + condition + block.
         pb.de(adata, donor_key="biopsy_sample", condition="timepoint", block="donor", copy=True)
@@ -398,6 +420,27 @@ def test_de_block_backward_compat_missing_column_and_legacy_backend(tmp_path: Pa
         assert captured_missing == {}
 
 
+@pytest.mark.parametrize("passed", [{}, {"compute_stratum_shrink": None}])
+def test_de_omits_compute_stratum_shrink_by_default(passed: dict):
+    adata = _make_multi_biopsy_adata(n_donors=4, cells_per_biopsy=6, n_genes=4)
+    calls: list[dict] = []
+    fake = SimpleNamespace(de=_record_de_kwargs(_make_fake_isocline({}).de, calls))
+    with mock.patch("panbiota.sc.load_backend", return_value=(fake, pb.TOOLS_BY_KEY["de"], "1.0.0")):
+        pb.de(adata, donor_key="biopsy_sample", condition="timepoint", copy=True, **passed)
+    assert len(calls) == 1
+    assert "compute_stratum_shrink" not in calls[0]
+
+
+@pytest.mark.parametrize("value", [False, True])
+def test_de_forwards_explicit_compute_stratum_shrink(value: bool):
+    adata = _make_multi_biopsy_adata(n_donors=4, cells_per_biopsy=6, n_genes=4)
+    calls: list[dict] = []
+    fake = SimpleNamespace(de=_record_de_kwargs(_make_fake_isocline({}).de, calls))
+    with mock.patch("panbiota.sc.load_backend", return_value=(fake, pb.TOOLS_BY_KEY["de"], "1.0.0")):
+        pb.de(adata, donor_key="biopsy_sample", condition="timepoint", compute_stratum_shrink=value, copy=True)
+    assert [c["compute_stratum_shrink"] for c in calls] == [value]
+
+
 @pytest.mark.skipif(not _has("meniscus"), reason="meniscus-sc not installed")
 def test_live_pp_sample_key_matches_direct_meniscus_and_separates_biopsies():
     import meniscus
@@ -459,7 +502,7 @@ def test_live_pp_sample_key_matches_direct_meniscus_and_separates_biopsies():
 
 
 @pytest.mark.skipif(not _has("isocline"), reason="isocline not installed")
-def test_live_de_block_matches_direct_isocline_paired_and_random_intercept():
+def test_live_de_block_matches_direct_isocline_paired_and_random_intercept(tmp_path: Path):
     import isocline
 
     adata = _make_multi_biopsy_adata(n_donors=6, cells_per_biopsy=30, n_genes=40, de_fold=2.5, n_de_genes=6, seed=42)
@@ -485,18 +528,18 @@ def test_live_de_block_matches_direct_isocline_paired_and_random_intercept():
         block="donor",
         backend="auto",
     )
-    assert res_pb.diagnostics["block_mode"] == "fixed_schur"
-    assert res_dir.diagnostics["block_mode"] == "fixed_schur"
+    assert res_dir.diagnostics["block_mode"] in _WITHIN
+    assert res_pb.diagnostics["block_mode"] == res_dir.diagnostics["block_mode"]
     pd.testing.assert_frame_equal(res_pb.table, res_dir.table)
     h = schema.get_history(out_pb)[-1]
     assert h["inputs"]["block"] == "donor"
-    assert h["meta"]["block_mode"] == "fixed_schur"
+    assert _recorded_block_modes(out_pb, tmp_path / "paired.h5ad") == {res_dir.diagnostics["block_mode"]}
     # Non-vacuous positive control: planted Post-vs-Pre genes must be detected.
     planted = {f"G{j}" for j in range(6)}
     called = set(res_pb.table.loc[res_pb.table["padj"] < 0.05, "gene"])
     assert len(planted & called) >= 4
 
-    # 2. Auto-paired design (donor -> panbiota_sample) with block="donor" matches biopsy_sample fixed_schur.
+    # 2. Auto-paired design (donor -> panbiota_sample) with block="donor" matches the biopsy_sample design.
     _, res_auto = pb.de(
         adata,
         donor="donor",
@@ -506,7 +549,7 @@ def test_live_de_block_matches_direct_isocline_paired_and_random_intercept():
         copy=True,
         return_result=True,
     )
-    assert res_auto.diagnostics["block_mode"] == "fixed_schur"
+    assert res_auto.diagnostics["block_mode"] == res_dir.diagnostics["block_mode"]
     np.testing.assert_allclose(
         res_auto.table["log2fc"].to_numpy(), res_dir.table["log2fc"].to_numpy(), atol=1e-10, rtol=1e-10
     )
@@ -515,7 +558,7 @@ def test_live_de_block_matches_direct_isocline_paired_and_random_intercept():
     )
 
     # 3. Between-block repeated-measures random-intercept GLS matches direct isocline.de.
-    _, res_re_pb = pb.de(
+    out_re, res_re_pb = pb.de(
         adata,
         donor_key="biopsy_sample",
         condition="response",
@@ -534,7 +577,9 @@ def test_live_de_block_matches_direct_isocline_paired_and_random_intercept():
         block="donor",
         backend="auto",
     )
-    assert res_re_pb.diagnostics["block_mode"] == "random_intercept"
+    assert res_re_dir.diagnostics["block_mode"] in _BETWEEN
+    assert res_re_pb.diagnostics["block_mode"] == res_re_dir.diagnostics["block_mode"]
+    assert _recorded_block_modes(out_re, tmp_path / "between.h5ad") == {res_re_dir.diagnostics["block_mode"]}
     pd.testing.assert_frame_equal(res_re_pb.table, res_re_dir.table)
 
     # 4. Backward compatibility: block=None matches direct isocline.de(..., block=None).
@@ -582,7 +627,7 @@ def test_live_de_block_matches_direct_isocline_paired_and_random_intercept():
         copy=True,
         return_result=True,
     )
-    assert res_meta.diagnostics["block_mode"] == "fixed_schur"
+    assert res_meta.diagnostics["block_mode"] == res_dir.diagnostics["block_mode"]
     np.testing.assert_allclose(
         res_meta.table["log2fc"].to_numpy(), res_dir.table["log2fc"].to_numpy(), atol=1e-10, rtol=1e-10
     )
@@ -609,3 +654,69 @@ def test_live_de_block_matches_direct_isocline_paired_and_random_intercept():
         return_result=True,
     )
     assert res_one_per_blk.diagnostics["block_mode"] == "none"
+
+
+@pytest.mark.skipif(not _has("isocline"), reason="isocline not installed")
+def test_live_de_default_raises_no_deprecation_warning(monkeypatch):
+    import isocline
+
+    adata = _make_multi_biopsy_adata()
+    calls: list[dict] = []
+    monkeypatch.setattr(isocline, "de", _record_de_kwargs(isocline.de, calls))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        pb.de(adata, donor="donor", condition="timepoint", backend="cpu", copy=True)
+    assert len(calls) == 1
+    assert "compute_stratum_shrink" not in calls[0]
+
+
+@pytest.mark.skipif(
+    not all(_has(m) for m in ("meniscus", "meridian", "fissure", "rheon", "fulcrum", "isocline")),
+    reason="Live scRNA backends (including isocline) not installed",
+)
+def test_live_run_scrna_raises_no_deprecation_warning(monkeypatch):
+    import isocline
+
+    adata = _make_multi_biopsy_adata()
+    calls: list[dict] = []
+    monkeypatch.setattr(isocline, "de", _record_de_kwargs(isocline.de, calls))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        out = pb.run_scrna(adata, condition="timepoint", donor="donor", device="cpu", copy=True)
+    assert "panbiota_de" in out.uns
+    assert len(calls) == 1
+    assert "compute_stratum_shrink" not in calls[0]
+
+
+@pytest.mark.skipif(not _has("isocline"), reason="isocline not installed")
+@pytest.mark.parametrize("value", [False, True])
+def test_live_de_explicit_compute_stratum_shrink_matches_direct_isocline(value: bool):
+    import isocline
+
+    adata = _make_multi_biopsy_adata()
+    design = dict(donor_key="biopsy_sample", formula="~ timepoint + donor", contrast="timepoint[T.Post]")
+    # isocline>=1.0 deprecates the argument, so an explicit value must warn exactly as a direct call does.
+    with warnings.catch_warnings(record=True) as direct_warnings:
+        warnings.simplefilter("always")
+        res_dir = isocline.de(
+            adata.copy(),
+            basis="within_donor_pca",
+            layer="counts",
+            compute_stratum_shrink=value,
+            backend="auto",
+            **design,
+        )
+    with warnings.catch_warnings(record=True) as pb_warnings:
+        warnings.simplefilter("always")
+        _, res_pb = pb.de(
+            adata, compute_stratum_shrink=value, backend="auto", copy=True, return_result=True, **design
+        )
+
+    def deprecations(caught):
+        return [str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)]
+
+    assert deprecations(pb_warnings) == deprecations(direct_warnings)
+    pd.testing.assert_frame_equal(res_pb.table, res_dir.table)
+    assert (res_pb.stratum_log2fc_shrunk is None) == (res_dir.stratum_log2fc_shrunk is None)
+    if res_dir.stratum_log2fc_shrunk is not None:
+        pd.testing.assert_frame_equal(res_pb.stratum_log2fc_shrunk, res_dir.stratum_log2fc_shrunk)

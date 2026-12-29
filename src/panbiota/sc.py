@@ -747,7 +747,7 @@ def de(
     layer: str | None = None,
     donor_metadata: Any | None = None,
     block: str | None = None,
-    compute_stratum_shrink: bool = False,
+    compute_stratum_shrink: bool | None = None,
     backend: str = "auto",
     copy: bool = False,
     return_result: bool = False,
@@ -811,6 +811,8 @@ def de(
     else:
         basis_rep = basis
 
+    if compute_stratum_shrink is not None:
+        extra_de_kwargs["compute_stratum_shrink"] = compute_stratum_shrink
     eff_backend = _resolve_isocline_backend(backend)
     donor_metadata = _numpy_backed_frame(donor_metadata)
     obs_cols = _active_obs_columns(
@@ -826,7 +828,6 @@ def de(
             strata_key=strata_key,
             layer=c_layer,
             donor_metadata=donor_metadata,
-            compute_stratum_shrink=compute_stratum_shrink,
             backend=eff_backend,
             **extra_de_kwargs,
         )
