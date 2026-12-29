@@ -298,6 +298,36 @@ def test_genomics_wrappers_forward_exact_signatures():
     )
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"use_indel_model": True},
+        {"use_indel_model": False},
+        {"use_c20_model": True},
+        {"use_c20_model": False},
+        {"collapse_polytomies": True},
+        {"collapse_polytomies": False},
+        {"min_support_collapse": 0.5},
+        {"min_support_collapse": 0.0},
+        {"use_indel_model": True, "use_c20_model": False, "collapse_polytomies": False, "min_support_collapse": 0.5},
+    ],
+)
+def test_tree_forwards_only_the_options_the_caller_sets(options):
+    calls = []
+
+    def fake_infer_tree(aligned, **kwargs):
+        calls.append((aligned, kwargs))
+        return "tree"
+
+    fake_cladon = SimpleNamespace(infer_tree=fake_infer_tree)
+    unset = dict.fromkeys(("use_indel_model", "use_c20_model", "collapse_polytomies", "min_support_collapse"))
+    with mock.patch("panbiota.genomics.load_backend", return_value=(fake_cladon, pb.TOOLS_BY_KEY["align"], "1.16.0")):
+        assert pb.tree("msa.fa", alphabet="dna", device="cpu", **options) == "tree"
+        assert pb.tree(Path("msa.fa"), alphabet="dna", device="cpu", **{**unset, **options}) == "tree"
+    assert calls == [("msa.fa", {"alphabet": "dna", "device": "cpu", **options})] * 2
+
+
 def test_atac_region_var_parsing():
     adata = ad.AnnData(
         X=sp.csr_matrix(np.ones((4, 3), dtype=np.float32)),
